@@ -1,0 +1,77 @@
+[
+  {
+    "name": "agent:plan",
+    "color": "5319e7",
+    "description": "Ask the planner to write a technical plan"
+  },
+  {
+    "name": "plan:approved",
+    "color": "0e8a16",
+    "description": "Approve the latest plan and start executors"
+  },
+  {
+    "name": "agent:stop",
+    "color": "b60205",
+    "description": "Stop automation on this issue or PR"
+  },
+  {
+    "name": "exec:app",
+    "color": "1d76db",
+    "description": "Executor: app-engineer (Python/FastAPI/SQL/JS)"
+  },
+  {
+    "name": "exec:infra",
+    "color": "1d76db",
+    "description": "Executor: infra-engineer (Terraform/Azure/CI)"
+  },
+  {
+    "name": "exec:platform",
+    "color": "1d76db",
+    "description": "Executor: platform-engineer (k3s/ArgoCD/Helm)"
+  },
+  {
+    "name": "exec:content",
+    "color": "1d76db",
+    "description": "Executor: content-engineer (MkDocs/docs)"
+  },
+  {
+    "name": "status:planning",
+    "color": "c5def5",
+    "description": "Planner is working"
+  },
+  {
+    "name": "status:plan-review",
+    "color": "fbca04",
+    "description": "Plan waits for your approval or /replan"
+  },
+  {
+    "name": "status:ready",
+    "color": "c2e0c6",
+    "description": "Queued, waiting for dependencies"
+  },
+  {
+    "name": "status:in-progress",
+    "color": "0052cc",
+    "description": "Executor agent is working"
+  },
+  {
+    "name": "status:to-check",
+    "color": "d93f0b",
+    "description": "Reviewer agent loop in progress"
+  },
+  {
+    "name": "status:in-review",
+    "color": "0e8a16",
+    "description": "Waiting for your review and merge"
+  },
+  {
+    "name": "status:blocked",
+    "color": "b60205",
+    "description": "Automation failed or needs a decision"
+  },
+  {
+    "name": "agent:subtask",
+    "color": "ededed",
+    "description": "Created by the planner from a parent issue"
+  }
+]

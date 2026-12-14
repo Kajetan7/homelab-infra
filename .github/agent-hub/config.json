@@ -1,0 +1,57 @@
+{
+  "owner": "Kajetan7",
+  "repo": "homelab-infra",
+  "area": "Homelab",
+  "base_branch": "main",
+  "plan_gate": "always",
+  "default_executor": "infra",
+  "repo_executors": [
+    "infra",
+    "platform"
+  ],
+  "executors": {
+    "app": "app-engineer",
+    "infra": "infra-engineer",
+    "platform": "platform-engineer",
+    "content": "content-engineer"
+  },
+  "trusted_actors": [
+    "Kajetan7"
+  ],
+  "max_fix_rounds": 2,
+  "project": {
+    "number": 3,
+    "status_field": "Status",
+    "area_field": "Area"
+  },
+  "models": {
+    "planner": {
+      "runtime": "cli",
+      "model": "fusion",
+      "fusion_tier": "max",
+      "max_ai_credits": 250
+    },
+    "reviewer": {
+      "runtime": "cli",
+      "model": "fusion",
+      "fusion_tier": "high",
+      "max_ai_credits": 150
+    },
+    "app-engineer": {
+      "runtime": "cloud",
+      "model": "auto"
+    },
+    "infra-engineer": {
+      "runtime": "cloud",
+      "model": "auto"
+    },
+    "platform-engineer": {
+      "runtime": "cloud",
+      "model": "auto"
+    },
+    "content-engineer": {
+      "runtime": "cloud",
+      "model": "mai-code-2"
+    }
+  }
+}
