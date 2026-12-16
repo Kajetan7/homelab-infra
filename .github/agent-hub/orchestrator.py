@@ -15,6 +15,7 @@ Subcommands (all read GITHUB_REPOSITORY and the JSON config next to this file):
   track         N STATUS    set status label and project fields for issue N
   sync-labels               create or update labels from labels.json
   role-config   ROLE        write model settings of an agent role to GITHUB_OUTPUT
+  extract-response JSONL OUT  write the agent's final raw Markdown answer from CLI JSONL output
 
 Tokens: GH_TOKEN (workflow token) for normal calls, AGENT_PAT for actions that Copilot must see
 as the owner (assignment, @copilot comments), PROJECT_PAT for the user-owned GitHub Project.
@@ -33,9 +34,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 COPILOT_LOGINS = {"copilot", "copilot-swe-agent", "copilot-swe-agent[bot]"}
 COPILOT_ASSIGNEE = "copilot-swe-agent[bot]"
+COPILOT_BRANCH_PREFIX = "copilot/"
+# Copilot cloud agent sessions run as this dynamic Actions workflow; its completion is the
+# reliable "executor finished" signal (PRs assigned with a user token are authored by that user,
+# so Copilot cannot request a review from them).
+COPILOT_SESSION_WORKFLOW = "dynamic/copilot-swe-agent/copilot"
 MARKER = "agent-hub:"
 PLAN_RE = re.compile(r"<!-- agent-hub:plan v=(\d+)")
 REVIEW_RE = re.compile(r"<!-- agent-hub:review round=(\d+)[^>]*?credits=([\d.]+)")
+REVIEW_SHA_RE = re.compile(r"<!-- agent-hub:review [^>]*?sha=([0-9a-f]+)")
 SUBTASK_RE = re.compile(r"<!-- agent-hub:subtask parent=(\d+) task=(\S+) depends=(\S*) -->")
 STATUSES = {
     "backlog": "Backlog",
@@ -163,6 +170,15 @@ def is_trusted(login: str, cfg: dict) -> bool:
 
 def has_marker(text: str | None) -> bool:
     return MARKER in (text or "")
+
+
+def is_copilot_pr(pr: dict) -> bool:
+    """Copilot PRs are authored by the assigning user when assigned with a PAT."""
+    if pr["user"]["login"].lower() in COPILOT_LOGINS:
+        return True
+    if (pr.get("head") or {}).get("ref", "").startswith(COPILOT_BRANCH_PREFIX):
+        return True
+    return any(a["login"].lower() in COPILOT_LOGINS for a in pr.get("assignees") or [])
 
 
 # --------------------------------------------------------------------------- status & project
@@ -296,25 +312,62 @@ def route_event(event_name: str, event: dict, cfg: dict) -> Route:
     if event_name == "pull_request":
         pr = event["pull_request"]
         number = pr["number"]
-        if event["action"] != "review_requested":
-            return Route(reason=f"pull_request.{event['action']} ignored", number=number)
-        reviewer = (event.get("requested_reviewer") or {}).get("login", "")
-        author = pr["user"]["login"].lower()
-        if sender.lower() not in COPILOT_LOGINS or author not in COPILOT_LOGINS:
-            return Route(reason="review request not from Copilot", number=number)
-        if not is_trusted(reviewer, cfg):
-            return Route(reason=f"review requested from {reviewer}", number=number)
+        act = event["action"]
+        if not is_copilot_pr(pr):
+            return Route(reason="not a Copilot pull request", number=number)
         if "agent:stop" in labels_of(pr):
             return Route(reason="agent:stop label present", number=number)
-        return Route("review", number, "Copilot finished a session", {"force": "false"})
+        if act == "review_requested":
+            reviewer = (event.get("requested_reviewer") or {}).get("login", "")
+            if sender.lower() not in COPILOT_LOGINS or not is_trusted(reviewer, cfg):
+                return Route(reason="review request not from Copilot to the owner", number=number)
+            return Route("review", number, "Copilot requested review", {"force": "false"})
+        if act == "ready_for_review" and trusted:
+            return Route("review", number, "PR marked ready for review", {"force": "false"})
+        return Route(reason=f"pull_request.{act} ignored", number=number)
+
+    if event_name == "workflow_run":
+        run = event["workflow_run"]
+        if run.get("path") != COPILOT_SESSION_WORKFLOW or event.get("action") != "completed":
+            return Route(reason=f"workflow_run {run.get('path')} {event.get('action')} ignored")
+        prs = run.get("pull_requests") or []
+        number = prs[0]["number"] if prs else 0
+        extra = {"force": "false", "head_branch": run.get("head_branch", "")}
+        if run.get("conclusion") == "success":
+            return Route("review", number, "Copilot session finished", extra)
+        if run.get("conclusion") in ("failure", "timed_out", "startup_failure"):
+            return Route("session-failed", number, f"Copilot session {run.get('conclusion')}",
+                         {**extra, "run_url": run.get("html_url", "")})
+        return Route(reason=f"Copilot session {run.get('conclusion')} ignored", number=number)
 
     return Route(reason=f"event {event_name} ignored")
+
+
+def find_pr_for_branch(branch: str) -> dict | None:
+    if not branch:
+        return None
+    owner = repo().split("/")[0]
+    prs = gh("GET", f"/repos/{repo()}/pulls?state=open&head={owner}:{urllib.parse.quote(branch, safe='')}")
+    return prs[0] if prs else None
 
 
 def cmd_route(_args: list[str]) -> int:
     cfg = load_config()
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     r = route_event(os.environ["GITHUB_EVENT_NAME"], event, cfg)
+    if r.action in ("review", "session-failed") and os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
+        pr = gh("GET", f"/repos/{repo()}/pulls/{r.number}") if r.number else \
+            find_pr_for_branch(r.extra.get("head_branch", ""))
+        if not pr or pr["state"] != "open" or not is_copilot_pr(pr) or "agent:stop" in labels_of(pr):
+            r = Route(reason=f"no open Copilot PR for {r.extra.get('head_branch')}")
+        else:
+            r.number = pr["number"]
+    if r.action == "session-failed":
+        comment(r.number, f"<!-- agent-hub:session-failed -->\nCopilot session ended without success "
+                          f"({r.reason}): {r.extra.get('run_url', '')}\nComment `@copilot <hint>` to retry.")
+        for target in [r.number, *linked_issues(r.number)]:
+            set_status(target, "blocked", cfg)
+        r.action = "none"
     set_output(action=r.action, number=str(r.number), force=r.extra.get("force", "false"),
                status=r.extra.get("status", ""))
     summary(f"**agent-hub route:** `{r.action}` for #{r.number} - {r.reason}")
@@ -632,7 +685,9 @@ def review_history(pr_number: int) -> list[dict]:
     for c in list_comments(pr_number):
         m = REVIEW_RE.search(c.get("body") or "")
         if m:
-            history.append({"round": int(m.group(1)), "credits": float(m.group(2)), "body": c["body"]})
+            sha = REVIEW_SHA_RE.search(c["body"])
+            history.append({"round": int(m.group(1)), "credits": float(m.group(2)), "body": c["body"],
+                            "sha": sha.group(1) if sha else None})
     return sorted(history, key=lambda h: h["round"])
 
 
@@ -642,10 +697,15 @@ def cmd_review_prompt(args: list[str]) -> int:
     cfg = load_config()
     pr = gh("GET", f"/repos/{repo()}/pulls/{number}")
     history = review_history(number)
+    head_sha = pr["head"]["sha"]
+    if history and not force and history[-1].get("sha") == head_sha:
+        set_output(skip="true", round=str(len(history)), sha=head_sha)
+        summary(f"Review skipped for PR #{number}: no new commits since the last review")
+        return 0
     round_no = len(history) + 1
     max_fix = int(cfg["max_fix_rounds"])
     if round_no > max_fix + 1 and not force:
-        set_output(skip="true", round=str(round_no))
+        set_output(skip="true", round=str(round_no), sha=head_sha)
         for target in [number, *linked_issues(number)]:
             set_status(target, "in-review", cfg)
         summary(f"Review skipped for PR #{number}: {max_fix} fix rounds already used")
@@ -676,13 +736,29 @@ def cmd_review_prompt(args: list[str]) -> int:
         parts += ["", f"## Your previous review (round {h['round']})", h["body"]]
     parts += ["", "Follow your output contract exactly. End with the `agent-review` JSON block."]
     out.write_text("\n".join(parts), encoding="utf-8")
-    set_output(skip="false", round=str(round_no), base=pr["base"]["ref"])
+    set_output(skip="false", round=str(round_no), base=pr["base"]["ref"], sha=head_sha)
     return 0
+
+
+def mark_ready(number: int) -> None:
+    pr = gh("GET", f"/repos/{repo()}/pulls/{number}")
+    if not pr.get("draft"):
+        return
+    query = """mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}"""
+    for token in (os.environ.get("GH_TOKEN", ""), os.environ.get("AGENT_PAT", "")):
+        if not token:
+            continue
+        try:
+            graphql(query, token, id=pr["node_id"])
+            return
+        except GitHubError as exc:
+            print(f"::warning::Could not mark PR #{number} ready with this token: {exc}")
 
 
 def cmd_review_publish(args: list[str]) -> int:
     number, response_path, round_no = int(args[0]), Path(args[1]), int(args[2])
     usage = args[3] if len(args) > 3 else None
+    head_sha = args[4] if len(args) > 4 else ""
     cfg = load_config()
     response = response_path.read_text(encoding="utf-8") if response_path.exists() else ""
     verdict = extract_block(response, "agent-review") or {}
@@ -691,7 +767,7 @@ def cmd_review_publish(args: list[str]) -> int:
     max_fix = int(cfg["max_fix_rounds"])
     decision = verdict.get("verdict")
     issues = linked_issues(number)
-    marker = f"<!-- agent-hub:review round={round_no} verdict={decision} credits={credits} -->"
+    marker = f"<!-- agent-hub:review round={round_no} verdict={decision} credits={credits} sha={head_sha} -->"
 
     if decision == "changes_requested" and round_no <= max_fix:
         comment(number, "\n".join([
@@ -725,7 +801,7 @@ def cmd_review_publish(args: list[str]) -> int:
         "**Next:** review and merge, comment `@copilot <request>` for more changes, or `/review` for "
         "another automated pass.",
     ]))
-    subprocess.run(["gh", "pr", "ready", str(number), "-R", repo()], capture_output=True)
+    mark_ready(number)
     for target in [number, *issues]:
         set_status(target, "in-review", cfg)
     summary(f"Review finished on PR #{number}: {decision} ({total} AI credits total)")
@@ -733,6 +809,37 @@ def cmd_review_publish(args: list[str]) -> int:
 
 
 # --------------------------------------------------------------------------- labels
+
+def final_answer(events: list[dict]) -> str:
+    """Pick the main agent's final answer from Copilot CLI `--output-format json` events.
+
+    Text mode renders Markdown for the terminal on some runners (fences and headings are lost),
+    so the raw `assistant.message` content is the only stable machine interface.
+    """
+    messages = [e["data"]["content"] for e in events
+                if e.get("type") == "assistant.message"
+                and (e.get("data") or {}).get("content", "").strip()
+                and not e["data"].get("parentToolCallId")]
+    for text in reversed(messages):
+        if "```agent-" in text:
+            return text
+    return messages[-1] if messages else ""
+
+
+def cmd_extract_response(args: list[str]) -> int:
+    src, out = Path(args[0]), Path(args[1])
+    events = []
+    if src.exists():
+        for line in src.read_text(encoding="utf-8").splitlines():
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    answer = final_answer(events)
+    out.write_text(answer, encoding="utf-8")
+    print(f"extracted {len(answer)} characters from {len(events)} events")
+    return 0
+
 
 def cmd_role_config(args: list[str]) -> int:
     role = load_config()["models"][args[0]]
@@ -765,6 +872,7 @@ COMMANDS = {
     "track": cmd_track,
     "sync-labels": cmd_sync_labels,
     "role-config": cmd_role_config,
+    "extract-response": cmd_extract_response,
 }
 
 
