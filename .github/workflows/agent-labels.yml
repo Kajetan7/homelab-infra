@@ -1,0 +1,26 @@
+# Managed by Kajetan7/agent-hub - do not edit here; change the hub and let it sync.
+name: agent-hub labels
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/agent-hub/labels.json
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  sync:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/agent-hub
+          persist-credentials: false
+      - run: python3 .github/agent-hub/orchestrator.py sync-labels
