@@ -9,10 +9,14 @@ on:
   issue_comment:
     types: [created]
   pull_request:
-    types: [review_requested]
+    types: [review_requested, ready_for_review]
+  # A Copilot cloud agent session finished (the executor is done with this round).
+  workflow_run:
+    workflows: ["Copilot cloud agent"]
+    types: [completed]
 
 concurrency:
-  group: agent-hub-${{ github.event.issue.number || github.event.pull_request.number }}
+  group: agent-hub-${{ github.event.issue.number || github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
 permissions: {}
@@ -33,13 +37,14 @@ jobs:
       skip: ${{ steps.review.outputs.skip }}
       round: ${{ steps.review.outputs.round }}
       base: ${{ steps.review.outputs.base }}
+      sha: ${{ steps.review.outputs.sha }}
     env:
       GH_TOKEN: ${{ github.token }}
       AGENT_PAT: ${{ secrets.AGENT_PAT }}
       PROJECT_PAT: ${{ secrets.PROJECT_PAT }}
     steps:
       # Always run orchestrator code from the default branch, never from a PR branch.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github/agent-hub
@@ -68,7 +73,7 @@ jobs:
           python3 .github/agent-hub/orchestrator.py review-prompt "${{ steps.route.outputs.number }}" /tmp/agent-hub/prompt.md
 
       - if: steps.route.outputs.action == 'plan' || (steps.route.outputs.action == 'review' && steps.review.outputs.skip != 'true')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: agent-hub-prompt
           path: /tmp/agent-hub/prompt.md
@@ -88,7 +93,7 @@ jobs:
       COPILOT_HOME: ${{ github.workspace }}/../copilot-home
     steps:
       - name: Checkout trusted agent profiles (default branch)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           path: trusted
@@ -98,14 +103,14 @@ jobs:
           persist-credentials: false
 
       - name: Checkout working tree
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.route.outputs.action == 'review' && format('refs/pull/{0}/head', needs.route.outputs.number) || github.event.repository.default_branch }}
           path: work
           fetch-depth: ${{ needs.route.outputs.action == 'review' && '0' || '1' }}
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: agent-hub-prompt
           path: ${{ runner.temp }}/agent-hub
@@ -115,7 +120,7 @@ jobs:
         working-directory: work
         run: git diff "origin/${{ needs.route.outputs.base }}...HEAD" > ../pr.diff && wc -l ../pr.diff
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: lts/*
 
@@ -150,14 +155,16 @@ jobs:
             --agent "$ROLE" \
             --model "${{ steps.model.outputs.model }}" "${effort[@]}" \
             --max-ai-credits "${{ steps.model.outputs.max_credits }}" \
-            --silent --no-ask-user --no-auto-update \
+            --output-format json --no-ask-user --no-auto-update \
             --allow-all-tools --deny-tool write --deny-tool memory --deny-tool 'shell(git push)' --deny-tool 'shell(gh:*)' \
             --usage-output-file "${{ runner.temp }}/agent-hub/usage.json" \
-            > "${{ runner.temp }}/agent-hub/response.md"
+            > "${{ runner.temp }}/agent-hub/response.jsonl"
           echo "copilot exit code: $?"
+          python3 ../trusted/.github/agent-hub/orchestrator.py extract-response \
+            "${{ runner.temp }}/agent-hub/response.jsonl" "${{ runner.temp }}/agent-hub/response.md"
           tail -c 2000 "${{ runner.temp }}/agent-hub/response.md"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: agent-hub-response
@@ -181,13 +188,13 @@ jobs:
       AGENT_PAT: ${{ secrets.AGENT_PAT }}
       PROJECT_PAT: ${{ secrets.PROJECT_PAT }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github/agent-hub
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: agent-hub-response
@@ -199,4 +206,4 @@ jobs:
 
       - name: Publish review
         if: needs.route.outputs.action == 'review'
-        run: python3 .github/agent-hub/orchestrator.py review-publish "${{ needs.route.outputs.number }}" /tmp/agent-hub/response.md "${{ needs.route.outputs.round }}" /tmp/agent-hub/usage.json
+        run: python3 .github/agent-hub/orchestrator.py review-publish "${{ needs.route.outputs.number }}" /tmp/agent-hub/response.md "${{ needs.route.outputs.round }}" /tmp/agent-hub/usage.json "${{ needs.route.outputs.sha }}"
