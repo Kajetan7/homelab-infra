@@ -18,7 +18,7 @@
   "trusted_actors": [
     "Kajetan7"
   ],
-  "max_fix_rounds": 2,
+  "max_fix_rounds": 5,
   "project": {
     "number": 3,
     "status_field": "Status",
@@ -52,6 +52,10 @@
     "content-engineer": {
       "runtime": "cloud",
       "model": "mai-code-2"
+    },
+    "fixer": {
+      "runtime": "cloud",
+      "model": "claude-sonnet-5.5"
     }
   }
 }

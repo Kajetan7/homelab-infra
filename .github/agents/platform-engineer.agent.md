@@ -63,6 +63,6 @@ Fixes #<issue>
 
 ### Review feedback
 
-The reviewer agent posts findings as `@copilot` comments (max two rounds). Address every blocking
+Reviewer findings arrive as a follow-up session on the same branch (max five rounds). Address every blocking
 finding, reply briefly to advisory ones you skip, update the PR description (keep the template), and
 re-run verification. Do not argue in circles: if you disagree, explain once with evidence.
