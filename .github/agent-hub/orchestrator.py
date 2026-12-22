@@ -90,9 +90,11 @@ class GitHubError(RuntimeError):
 
 
 def gh(method: str, path: str, body: dict | None = None, token: str | None = None,
-       paginate: bool = False):
+       paginate: bool = False, headers: dict[str, str] | None = None):
     """Call the GitHub REST API through the gh CLI and return parsed JSON."""
     cmd = ["gh", "api", "-X", method, path, "-H", "Accept: application/vnd.github+json"]
+    for key, value in (headers or {}).items():
+        cmd += ["-H", f"{key}: {value}"]
     if paginate:
         cmd += ["--paginate", "--slurp"]
     env = dict(os.environ)
@@ -755,6 +757,45 @@ def mark_ready(number: int) -> None:
             print(f"::warning::Could not mark PR #{number} ready with this token: {exc}")
 
 
+AGENT_TASKS_API_VERSION = "2026-03-10"
+
+
+def fix_task_payload(pr: dict, issue: dict | None, round_no: int, findings: str, cfg: dict) -> dict:
+    """Agent task that commits fixes to the existing PR branch with the configured fixer model."""
+    executor = executor_of(issue, cfg) if issue else cfg["default_executor"]
+    agent = cfg["executors"][executor]
+    model = (cfg["models"].get("fixer") or cfg["models"].get(agent) or {}).get("model", "auto")
+    issue_ref = f" for issue #{issue['number']}" if issue else ""
+    prompt = "\n".join([
+        f"Address the blocking findings from automated review round {round_no}/{cfg['max_fix_rounds']} "
+        f"on pull request #{pr['number']}{issue_ref}. Commit the fixes to this existing branch; do not "
+        "open a new pull request.",
+        "Fix every blocking finding, reply to advisory findings only if you skip them, keep the PR "
+        "description in the template from your agent profile up to date, and re-run verification.",
+        "",
+        "## Review findings",
+        findings,
+    ])
+    payload = {
+        "prompt": prompt,
+        "custom_agent": agent,
+        "base_ref": pr["base"]["ref"],
+        "head_ref": pr["head"]["ref"],
+        "create_pull_request": False,
+    }
+    if model != "auto":
+        payload["model"] = model
+    return payload
+
+
+def start_fix_task(pr: dict, issue: dict | None, round_no: int, findings: str, cfg: dict) -> dict:
+    payload = fix_task_payload(pr, issue, round_no, findings, cfg)
+    task = gh("POST", f"/agents/repos/{repo()}/tasks", payload, token=pat(),
+              headers={"X-GitHub-Api-Version": AGENT_TASKS_API_VERSION})
+    return {"agent": payload["custom_agent"], "model": payload.get("model", "auto"),
+            "url": (task or {}).get("html_url", "")}
+
+
 def cmd_review_publish(args: list[str]) -> int:
     number, response_path, round_no = int(args[0]), Path(args[1]), int(args[2])
     usage = args[3] if len(args) > 3 else None
@@ -770,13 +811,32 @@ def cmd_review_publish(args: list[str]) -> int:
     marker = f"<!-- agent-hub:review round={round_no} verdict={decision} credits={credits} sha={head_sha} -->"
 
     if decision == "changes_requested" and round_no <= max_fix:
-        comment(number, "\n".join([
-            f"@copilot please address the blocking findings below (agent review round "
-            f"{round_no}/{max_fix}). Keep the PR description template up to date and re-run verification.",
-            marker,
-            "",
-            body_md,
-        ]), token=pat())
+        pr = gh("GET", f"/repos/{repo()}/pulls/{number}")
+        issue = get_issue(issues[0]) if issues else None
+        try:
+            task = start_fix_task(pr, issue, round_no, body_md, cfg)
+            # Bot-authored on purpose: Copilot ignores it, so it does not start a second session.
+            comment(number, "\n".join([
+                marker,
+                f"## Agent review round {round_no}/{max_fix} - changes requested",
+                f"<sub>fix dispatched to `{task['agent']}` with model `{task['model']}`"
+                + (f" - [session]({task['url']})" if task["url"] else "") + f" - {credits} AI credits</sub>",
+                "",
+                body_md,
+            ]))
+        except GitHubError as exc:
+            print(f"::warning::Agent task API failed, falling back to @copilot: {exc}")
+            comment(number, "\n".join([
+                f"@copilot please address the blocking findings below (agent review round "
+                f"{round_no}/{max_fix}). Keep the PR description template up to date and re-run verification.",
+                marker,
+                "",
+                f"> Note: the fixer model could not be forced (agent task API: `{str(exc)[:200]}`); "
+                "this round inherits the PR's model. Grant `AGENT_PAT` the *Agent tasks: read and write* "
+                "permission (agent-hub docs/setup.md).",
+                "",
+                body_md,
+            ]), token=pat())
         for target in [number, *issues]:
             set_status(target, "to-check", cfg)
         summary(f"Review round {round_no} on PR #{number}: changes requested ({credits} AI credits)")
